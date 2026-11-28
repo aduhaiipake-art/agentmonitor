@@ -1,0 +1,95 @@
+name: Patch & Build Controller
+on: [workflow_dispatch]
+
+jobs:
+  patch:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Set up JDK 17
+      uses: actions/setup-java@v4
+      with:
+        java-version: '17'
+        distribution: 'temurin'
+
+    - name: Extract
+      run: |
+        unzip -q agentmonitor.zip
+        GRADLEW_PATH=$(find . -name "gradlew" -type f | head -n 1)
+        DIR=$(dirname "$GRADLEW_PATH")
+        cp -r "$DIR"/* .
+        cp -r "$DIR"/.[!.]* . 2>/dev/null || true
+
+    - name: Patch Controller Code
+      run: |
+        cat > controller/src/main/java/com/xentra/controller/MainActivity.kt << 'EOF'
+        package com.xentra.controller
+
+        import android.os.Bundle
+        import android.os.Handler
+        import android.os.Looper
+        import androidx.appcompat.app.AppCompatActivity
+        import androidx.recyclerview.widget.LinearLayoutManager
+        import androidx.recyclerview.widget.RecyclerView
+        import org.json.JSONObject
+        import java.util.concurrent.Executors
+
+        class MainActivity : AppCompatActivity() {
+            private val items = mutableListOf<JSONObject>()
+            private lateinit var adapter: FeedAdapter
+            private val executor = Executors.newSingleThreadExecutor()
+            private val ui = Handler(Looper.getMainLooper())
+            private var isRunning = true
+
+            override fun onCreate(s: Bundle?) {
+                super.onCreate(s)
+                val rv = RecyclerView(this).apply { layoutManager = LinearLayoutManager(this@MainActivity) }
+                adapter = FeedAdapter(items)
+                rv.adapter = adapter
+                setContentView(rv)
+                poll()
+            }
+
+            private fun poll() {
+                executor.execute {
+                    while (isRunning) {
+                        try {
+                            val arr = Net.fetchFeed()
+                            ui.post {
+                                items.clear()
+                                for (i in 0 until arr.length()) items.add(arr.getJSONObject(i))
+                                adapter.notifyDataSetChanged()
+                            }
+                        } catch (e: Exception) { e.printStackTrace() }
+                        try { Thread.sleep(5000) } catch (_: InterruptedException) {}
+                    }
+                }
+            }
+
+            override fun onDestroy() {
+                isRunning = false
+                executor.shutdownNow()
+                super.onDestroy()
+            }
+        }
+        EOF
+
+        # Pastiin izin INTERNET ada
+        sed -i '/<application/i \    <uses-permission android:name="android.permission.INTERNET"/>' controller/src/main/AndroidManifest.xml
+
+    - name: Install SDK
+      run: |
+        yes | /usr/local/lib/android/sdk/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null 2>&1
+        /usr/local/lib/android/sdk/cmdline-tools/latest/bin/sdkmanager "platforms;android-34" "build-tools;34.0.0"
+
+    - name: Build
+      run: |
+        chmod +x gradlew
+        ./gradlew :controller:assembleDebug --no-daemon
+
+    - name: Upload Controller
+      uses: actions/upload-artifact@v4
+      with:
+        name: controller-debug-fixed
+        path: controller/build/outputs/apk/debug/controller-debug.apk
